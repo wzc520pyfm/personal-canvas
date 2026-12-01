@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { CalendarDays, ListChecks, Minus, Plus, Sheet, SquareTerminal, StickyNote, Table2 } from "lucide-react";
 import { GridLayout, useContainerWidth, type Layout } from "react-grid-layout";
 import "react-grid-layout/css/styles.css";
@@ -17,6 +17,16 @@ import { A2uiView } from "@/components/a2ui-view";
 import { CodingPanel } from "@/components/coding-panel";
 import { useWorkspace } from "@/components/workspace";
 import { useI18n } from "@/lib/i18n";
+import {
+  CANVAS_GRID,
+  armTool,
+  canvasCompactor,
+  pointerGesture,
+  pinPlacement,
+  placeWithoutOverlap,
+  previewRect,
+  resolvePlacement,
+} from "@/lib/placement";
 import type { PublicCanvas, WidgetKind, WidgetSpec, WidgetView } from "@/lib/types";
 
 const KIND_LABEL: Record<WidgetKind, string> = {
@@ -31,7 +41,22 @@ const KIND_LABEL: Record<WidgetKind, string> = {
   notes: "笔记",
 };
 
-const DOCK: Array<{ kind: WidgetKind; title: string; w: number; h: number; icon: typeof CalendarDays }> = [
+type DockTool = { kind: WidgetKind; title: string; w: number; h: number; icon: typeof CalendarDays };
+
+type PreviewBox = { left: number; top: number; width: number; height: number };
+
+type Pointer = { clientX: number; clientY: number };
+
+type RailGesture = {
+  tool: DockTool;
+  pointerId: number;
+  startX: number;
+  startY: number;
+  dragging: boolean;
+  target: HTMLButtonElement;
+};
+
+const DOCK: DockTool[] = [
   { kind: "calendar", title: "日程", w: 6, h: 10, icon: CalendarDays },
   { kind: "spreadsheet", title: "表格", w: 6, h: 10, icon: Table2 },
   { kind: "tasks", title: "任务", w: 4, h: 8, icon: ListChecks },
@@ -61,9 +86,28 @@ export function CanvasBoard({ canvas }: { canvas: PublicCanvas }) {
   const [arranging, setArranging] = useState(false);
   const [zoom, setZoom] = useState(1);
   const [offer, setOffer] = useState<null | "drag" | "apply">(null);
+  const [armed, setArmed] = useState<DockTool | null>(null);
+  const [dragItem, setDragItem] = useState<DockTool | null>(null);
+  const [pointer, setPointer] = useState<Pointer | null>(null);
+  const [preview, setPreview] = useState<PreviewBox | null>(null);
   const resolving = useRef(false);
+  const placing = useRef(false);
+  const fromPointer = useRef(false);
+  const ignorePointerUp = useRef(false);
+  const railGesture = useRef<RailGesture | null>(null);
+  const gridFrameRef = useRef<HTMLDivElement>(null);
+  const canvasRef = useRef(canvas);
+  const zoomRef = useRef(zoom);
+  const colsRef = useRef(1);
+  const widthRef = useRef(width);
+  const armedRef = useRef(armed);
+  canvasRef.current = canvas;
+  zoomRef.current = zoom;
+  widthRef.current = width;
+  armedRef.current = armed;
   const proposal = state?.proposals.find((item) => item.canvasId === canvas.id);
   const cols = width < 860 ? 1 : 12;
+  colsRef.current = cols;
   const widgets = useMemo(() => {
     return [...canvas.widgets].sort((left, right) => {
       const leftBox = canvas.layout.find((item) => item.i === left.id);
@@ -149,26 +193,223 @@ export function CanvasBoard({ canvas }: { canvas: PublicCanvas }) {
     }
   }
 
-  async function addWidget(kind: WidgetKind, title: string, w: number, h: number) {
-    if (canvas.widgets.some((widget) => widget.kind === kind && kind === "coding")) return;
-    const id = `w_${kind}_${Math.random().toString(36).slice(2, 8)}`;
-    const y = canvas.layout.reduce((max, item) => Math.max(max, item.y + item.h), 0);
+  function clearPlacement() {
+    const gesture = railGesture.current;
+    railGesture.current = null;
+    setArmed(null);
+    setDragItem(null);
+    setPreview(null);
+    setPointer(null);
+    if (gesture && gesture.target.hasPointerCapture(gesture.pointerId)) {
+      gesture.target.releasePointerCapture(gesture.pointerId);
+    }
+  }
+
+  function showPreview(clientX: number, clientY: number, tool: DockTool) {
+    const frame = gridFrameRef.current;
+    const gridWidth = widthRef.current;
+    if (!frame || gridWidth <= 0) {
+      setPreview(null);
+      return null;
+    }
+    const bounds = frame.getBoundingClientRect();
+    const measuredZoom = bounds.width > 0 ? bounds.width / gridWidth : zoomRef.current;
+    const metrics = {
+      gridWidth,
+      cols: colsRef.current,
+      rowHeight: CANVAS_GRID.rowHeight,
+      margin: CANVAS_GRID.margin,
+      padding: CANVAS_GRID.padding,
+      zoom: measuredZoom > 0 ? measuredZoom : 1,
+    };
+    const placed = resolvePlacement(clientX, clientY, bounds, metrics, tool, canvasRef.current.layout);
+    setPreview(placed ? previewRect(metrics, placed) : null);
+    return placed;
+  }
+
+  const showPreviewRef = useRef(showPreview);
+  const clearPlacementRef = useRef(clearPlacement);
+  const dragItemRef = useRef(dragItem);
+  showPreviewRef.current = showPreview;
+  clearPlacementRef.current = clearPlacement;
+  dragItemRef.current = dragItem;
+
+  function codingTaken(tool: DockTool) {
+    return tool.kind === "coding" && canvasRef.current.widgets.some((widget) => widget.kind === "coding");
+  }
+
+  async function placeWidget(tool: DockTool, at: { x: number; y: number; w: number; h: number }) {
+    if (codingTaken(tool)) {
+      toast.message(t("codingExists"));
+      setArmed(null);
+      setPreview(null);
+      setPointer(null);
+      return;
+    }
+    if (placing.current) return;
+    placing.current = true;
+    const current = canvasRef.current;
+    const id = `w_${tool.kind}_${Math.random().toString(36).slice(2, 8)}`;
+    const box = placeWithoutOverlap(current.layout, {
+      i: id,
+      x: at.x,
+      y: at.y,
+      w: at.w,
+      h: at.h,
+      minW: colsRef.current <= 1 ? 1 : 3,
+      minH: 4,
+    });
+    pinPlacement(id, box);
     const spec: WidgetSpec = {
       id,
-      kind,
-      title,
+      kind: tool.kind,
+      title: tool.title,
       sourceId: "all",
       partOfDay: "all",
       dayWindow: "today",
-      note: kind === "agent-work" ? "手动加上的记录。" : "",
+      note: tool.kind === "agent-work" ? "手动加上的记录。" : "",
     };
-    await send(`/api/canvases/${canvas.id}`, {
-      method: "PATCH",
-      body: JSON.stringify({
-        widgets: [...canvas.widgets.map(toSpec), spec],
-        layout: [...canvas.layout, { i: id, x: 0, y, w, h, minW: 3, minH: 4 }],
-      }),
-    });
+    try {
+      await send(`/api/canvases/${current.id}`, {
+        method: "PATCH",
+        body: JSON.stringify({
+          widgets: [...current.widgets.map(toSpec), spec],
+          layout: [...current.layout, box],
+        }),
+      });
+    } finally {
+      placing.current = false;
+      setArmed(null);
+      setDragItem(null);
+      setPreview(null);
+      setPointer(null);
+    }
+  }
+
+  useEffect(() => {
+    setOffer(null);
+    setArmed(null);
+    setDragItem(null);
+    setPreview(null);
+    setPointer(null);
+    railGesture.current = null;
+  }, [canvas.id]);
+
+  useEffect(() => {
+    const stop = (event: Event) => {
+      if (ignorePointerUp.current) {
+        ignorePointerUp.current = false;
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
+      if (event.type === "click" && fromPointer.current) {
+        fromPointer.current = false;
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      if (!armedRef.current && !dragItemRef.current && !railGesture.current) return;
+      if (railGesture.current) ignorePointerUp.current = true;
+      clearPlacementRef.current();
+    };
+    const onMove = (event: PointerEvent) => {
+      const tool = armedRef.current;
+      if (!tool || railGesture.current?.dragging) return;
+      setPointer({ clientX: event.clientX, clientY: event.clientY });
+      showPreviewRef.current(event.clientX, event.clientY, tool);
+    };
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", stop, true);
+    window.addEventListener("click", stop, true);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", stop, true);
+      window.removeEventListener("click", stop, true);
+    };
+  }, []);
+
+  function onToolPointerDown(tool: DockTool, event: React.PointerEvent<HTMLButtonElement>) {
+    if (event.button !== 0) return;
+    event.preventDefault();
+    fromPointer.current = true;
+    railGesture.current = {
+      tool,
+      pointerId: event.pointerId,
+      startX: event.clientX,
+      startY: event.clientY,
+      dragging: false,
+      target: event.currentTarget,
+    };
+    event.currentTarget.setPointerCapture(event.pointerId);
+  }
+
+  function onToolPointerMove(event: React.PointerEvent<HTMLButtonElement>) {
+    const gesture = railGesture.current;
+    if (!gesture || gesture.pointerId !== event.pointerId) return;
+    const distance = Math.hypot(event.clientX - gesture.startX, event.clientY - gesture.startY);
+    if (pointerGesture(distance) === "click") return;
+    if (!gesture.dragging) {
+      gesture.dragging = true;
+      setArmed(null);
+      setDragItem(gesture.tool);
+    }
+    setPointer({ clientX: event.clientX, clientY: event.clientY });
+    showPreviewRef.current(event.clientX, event.clientY, gesture.tool);
+  }
+
+  function onToolPointerUp(event: React.PointerEvent<HTMLButtonElement>) {
+    const gesture = railGesture.current;
+    if (!gesture || gesture.pointerId !== event.pointerId) return;
+    railGesture.current = null;
+    if (gesture.target.hasPointerCapture(event.pointerId)) {
+      gesture.target.releasePointerCapture(event.pointerId);
+    }
+    if (ignorePointerUp.current) return;
+    if (gesture.dragging) {
+      const placed = showPreviewRef.current(event.clientX, event.clientY, gesture.tool);
+      setDragItem(null);
+      if (!placed) {
+        setPreview(null);
+        setPointer(null);
+        return;
+      }
+      void placeWidget(gesture.tool, placed);
+      return;
+    }
+    if (codingTaken(gesture.tool)) {
+      toast.message(t("codingExists"));
+      return;
+    }
+    const next = armTool(armedRef.current, gesture.tool);
+    setArmed(next);
+    setPointer(next ? { clientX: event.clientX, clientY: event.clientY } : null);
+    if (!next) setPreview(null);
+    else showPreviewRef.current(event.clientX, event.clientY, next);
+  }
+
+  function onToolClick(tool: DockTool) {
+    if (fromPointer.current) {
+      fromPointer.current = false;
+      return;
+    }
+    if (codingTaken(tool)) {
+      toast.message(t("codingExists"));
+      return;
+    }
+    setArmed((current) => armTool(current, tool));
+  }
+
+  function onCanvasClick(event: React.MouseEvent<HTMLDivElement>) {
+    const tool = armedRef.current;
+    if (!tool || ignorePointerUp.current) return;
+    const placed = showPreviewRef.current(event.clientX, event.clientY, tool);
+    if (!placed) return;
+    void placeWidget(tool, placed);
   }
 
   async function retarget(widget: WidgetView, sourceId: string) {
@@ -197,33 +438,68 @@ export function CanvasBoard({ canvas }: { canvas: PublicCanvas }) {
   );
 
   return (
-    <div className="pc-board">
+    <div className={`pc-board${armed ? " is-placing" : ""}${dragItem ? " is-dragging" : ""}`}>
       {offer ? (
-        <div className="pc-banner glass">
-          <p>
-            {offer === "apply"
-              ? "排布已经应用到这块画布。要不要记住这个布局？"
-              : t("offer")}
-          </p>
-          <Button type="button" size="sm" onClick={() => void remember()}>
-            {t("remember")}
-          </Button>
+        <div className="pc-offer-row">
+          <div className="pc-offer glass" role="status">
+            <p>
+              {offer === "apply"
+                ? "排布已经应用到这块画布。要不要记住这个布局？"
+                : t("offer")}
+            </p>
+            <div className="pc-offer-actions">
+              <Button type="button" size="sm" variant="outline" onClick={() => setOffer(null)}>
+                {t("dismiss")}
+              </Button>
+              <Button type="button" size="sm" onClick={() => void remember()}>
+                {t("remember")}
+              </Button>
+            </div>
+          </div>
         </div>
       ) : null}
 
       <aside className="pc-dock glass" aria-label={t("addBlock")}>
-        {DOCK.map((item) => (
-          <button
-            key={item.kind}
-            type="button"
-            title={item.title}
-            aria-label={item.title}
-            onClick={() => void addWidget(item.kind, item.title, item.w, item.h)}
-          >
-            <item.icon size={16} strokeWidth={1.8} />
-          </button>
-        ))}
+        {DOCK.map((item) => {
+          const picked = armed?.kind === item.kind;
+          return (
+            <button
+              key={item.kind}
+              type="button"
+              data-tool={item.kind}
+              title={picked ? `${item.title} · ${t("cancelPlace")}` : item.title}
+              aria-label={item.title}
+              aria-pressed={picked}
+              className={picked ? "is-armed" : undefined}
+              onPointerDown={(event) => onToolPointerDown(item, event)}
+              onPointerMove={onToolPointerMove}
+              onPointerUp={onToolPointerUp}
+              onPointerCancel={() => {
+                ignorePointerUp.current = true;
+                clearPlacement();
+              }}
+              onClick={() => onToolClick(item)}
+            >
+              <item.icon size={16} strokeWidth={1.8} />
+            </button>
+          );
+        })}
       </aside>
+
+      {pointer && (armed || dragItem) ? (
+        <div
+          className="pc-place-ghost glass"
+          style={{
+            left: pointer.clientX,
+            top: pointer.clientY,
+            transform: pointer.clientY < 92 ? "translate(-50%, 16px)" : undefined,
+          }}
+          role="status"
+        >
+          <strong>{(dragItem ?? armed)?.title}</strong>
+          <span>{dragItem ? t("dragHint") : t("placeHint")}</span>
+        </div>
+      ) : null}
 
       <Dialog
         open={Boolean(proposal)}
@@ -248,15 +524,16 @@ export function CanvasBoard({ canvas }: { canvas: PublicCanvas }) {
 
       <div className="pc-board-scroll" ref={containerRef}>
         {mounted ? (
-          <div style={{ zoom }}>
+          <div className="pc-grid-frame" ref={gridFrameRef} style={{ zoom }}>
           <GridLayout
             width={width}
             layout={layout}
+            compactor={canvasCompactor}
             gridConfig={{
               cols,
-              rowHeight: 28,
-              margin: [12, 12] as const,
-              containerPadding: [0, 0] as const,
+              rowHeight: CANVAS_GRID.rowHeight,
+              margin: CANVAS_GRID.margin,
+              containerPadding: CANVAS_GRID.padding,
               maxRows: Number.POSITIVE_INFINITY,
             }}
             dragConfig={{
@@ -310,6 +587,13 @@ export function CanvasBoard({ canvas }: { canvas: PublicCanvas }) {
               </div>
             ))}
           </GridLayout>
+          {preview ? (
+            <div
+              className="pc-drop-preview"
+              style={{ left: preview.left, top: preview.top, width: preview.width, height: preview.height }}
+            />
+          ) : null}
+          {armed ? <div className="pc-place-layer" onClick={onCanvasClick} /> : null}
           </div>
         ) : (
           <div className="h-40" />
