@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { describe, test } from "node:test";
+import { canvasIdFromPath, layoutSaveChoice } from "../src/lib/layout-save";
 import {
   armTool,
   canvasCompactor,
@@ -112,15 +113,42 @@ describe("widget placement", () => {
     clearPins();
   });
 
-  test("the layout prompt copy is unchanged", () => {
+  test("the save entry is for the open canvas and updates a memory that already exists", () => {
+    assert.equal(canvasIdFromPath("/canvas/today"), "today");
+    assert.equal(canvasIdFromPath("/canvas/a%2Fb"), "a/b");
+    assert.equal(canvasIdFromPath("/"), null);
+    assert.equal(canvasIdFromPath("/settings"), null);
+    assert.equal(canvasIdFromPath("/connections"), null);
+    const fresh = layoutSaveChoice([], "canvas-1");
+    assert.equal(fresh.mode, "create");
+    assert.equal(fresh.labelKey, "remember");
+    assert.equal(fresh.note, "从画布上记住的布局。");
+    const again = layoutSaveChoice(
+      [{ kind: "canvas-layout", canvasId: "canvas-1" }, { kind: "role" }],
+      "canvas-1",
+    );
+    assert.equal(again.mode, "update");
+    assert.equal(again.labelKey, "updateLayout");
+    assert.equal(again.note, undefined);
+    assert.equal(layoutSaveChoice([{ kind: "canvas-layout", canvasId: "other" }], "canvas-1").mode, "create");
+  });
+
+  test("a layout change does not ask to remember, and save stays in the chrome", () => {
     const root = path.join(import.meta.dirname, "..");
     const i18n = fs.readFileSync(path.join(root, "src/lib/i18n.tsx"), "utf8");
     const board = fs.readFileSync(path.join(root, "src/components/canvas-board.tsx"), "utf8");
+    const shell = fs.readFileSync(path.join(root, "src/components/shell.tsx"), "utf8");
+    const css = fs.readFileSync(path.join(root, "src/app/canvas-chrome.css"), "utf8");
     assert.match(i18n, /记住这个布局/);
-    assert.match(i18n, /拖动已写进这块画布，下次打开还在。要不要也记成一条可删除的布局记忆？/);
-    assert.match(board, /排布已经应用到这块画布。要不要记住这个布局？/);
-    assert.match(board, /pc-offer/);
-    assert.doesNotMatch(board, /pc-banner/);
+    assert.match(i18n, /更新这个布局/);
+    assert.doesNotMatch(i18n, /要不要也记成一条可删除的布局记忆/);
+    assert.doesNotMatch(i18n, /先不用/);
+    assert.doesNotMatch(board, /pc-offer|pc-banner|setOffer|先不用|要不要记住这个布局/);
+    assert.doesNotMatch(board, /\/remember/);
+    assert.doesNotMatch(css, /pc-offer/);
+    assert.match(shell, /pc-save-layout/);
+    assert.match(shell, /layoutSaveChoice/);
+    assert.match(shell, /data-save-layout/);
     assert.match(board, /armTool/);
     assert.match(board, /resolvePlacement/);
   });
