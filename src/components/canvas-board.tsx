@@ -85,7 +85,6 @@ export function CanvasBoard({ canvas }: { canvas: PublicCanvas }) {
   const [prompt, setPrompt] = useState("把今天下午的日程和这张表放在一起");
   const [arranging, setArranging] = useState(false);
   const [zoom, setZoom] = useState(1);
-  const [offer, setOffer] = useState<null | "drag" | "apply">(null);
   const [armed, setArmed] = useState<DockTool | null>(null);
   const [dragItem, setDragItem] = useState<DockTool | null>(null);
   const [pointer, setPointer] = useState<Pointer | null>(null);
@@ -142,20 +141,10 @@ export function CanvasBoard({ canvas }: { canvas: PublicCanvas }) {
       minH: item.minH,
     }));
     if (JSON.stringify(normalized) === JSON.stringify(canvas.layout)) return;
-    setOffer("drag");
     await send(`/api/canvases/${canvas.id}`, {
       method: "PATCH",
       body: JSON.stringify({ layout: normalized }),
     });
-  }
-
-  async function remember() {
-    await send(`/api/canvases/${canvas.id}/remember`, {
-      method: "POST",
-      body: JSON.stringify({ note: "从画布上记住的布局。" }),
-    });
-    setOffer(null);
-    toast.success(t("remembered"));
   }
 
   async function arrange() {
@@ -189,7 +178,6 @@ export function CanvasBoard({ canvas }: { canvas: PublicCanvas }) {
           decision: action.name === "apply_layout" ? "apply" : "dismiss",
         }),
       });
-      if (action.name === "apply_layout") setOffer("apply");
     }
   }
 
@@ -287,7 +275,6 @@ export function CanvasBoard({ canvas }: { canvas: PublicCanvas }) {
   }
 
   useEffect(() => {
-    setOffer(null);
     setArmed(null);
     setDragItem(null);
     setPreview(null);
@@ -439,26 +426,6 @@ export function CanvasBoard({ canvas }: { canvas: PublicCanvas }) {
 
   return (
     <div className={`pc-board${armed ? " is-placing" : ""}${dragItem ? " is-dragging" : ""}`}>
-      {offer ? (
-        <div className="pc-offer-row">
-          <div className="pc-offer glass" role="status">
-            <p>
-              {offer === "apply"
-                ? "排布已经应用到这块画布。要不要记住这个布局？"
-                : t("offer")}
-            </p>
-            <div className="pc-offer-actions">
-              <Button type="button" size="sm" variant="outline" onClick={() => setOffer(null)}>
-                {t("dismiss")}
-              </Button>
-              <Button type="button" size="sm" onClick={() => void remember()}>
-                {t("remember")}
-              </Button>
-            </div>
-          </div>
-        </div>
-      ) : null}
-
       <aside className="pc-dock glass" aria-label={t("addBlock")}>
         {DOCK.map((item) => {
           const picked = armed?.kind === item.kind;
@@ -646,9 +613,6 @@ export function CanvasBoard({ canvas }: { canvas: PublicCanvas }) {
           ))}
           <button type="button" className="pc-chip" style={{ ["--tint" as string]: "#4fc08d" }} onClick={() => void send("/api/refresh", { method: "POST" })}>
             {t("refresh")}
-          </button>
-          <button type="button" className="pc-chip" style={{ ["--tint" as string]: "#e8b84a" }} onClick={() => void remember()}>
-            {t("remember")}
           </button>
         </div>
         <div className="pc-composer-row">

@@ -4,6 +4,7 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import { MenuIcon } from "lucide-react";
+import { toast } from "sonner";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -17,6 +18,7 @@ import {
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetTrigger } from "@/components/ui/sheet";
 import { useWorkspace } from "@/components/workspace";
 import { useI18n } from "@/lib/i18n";
+import { canvasIdFromPath, layoutSaveChoice } from "@/lib/layout-save";
 
 export function Shell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
@@ -77,13 +79,16 @@ export function Shell({ children }: { children: React.ReactNode }) {
           ))}
           <CreateCanvas />
         </nav>
-        <nav className="pc-modes" aria-label="模式">
-          {modes.map((mode) => (
-            <Link key={mode.href} href={mode.href} className={`pc-mode ${mode.active ? "active" : ""}`}>
-              {mode.label}
-            </Link>
-          ))}
-        </nav>
+        <div className="pc-top-actions">
+          <SaveLayout pathname={pathname} />
+          <nav className="pc-modes" aria-label="模式">
+            {modes.map((mode) => (
+              <Link key={mode.href} href={mode.href} className={`pc-mode ${mode.active ? "active" : ""}`}>
+                {mode.label}
+              </Link>
+            ))}
+          </nav>
+        </div>
       </header>
       <div className={`pc-stage ${onCanvas ? "canvas" : ""}`}>
         {loading ? <p className="px-6 py-4 text-sm text-muted-foreground">{t("loading")}</p> : null}
@@ -98,6 +103,44 @@ export function Shell({ children }: { children: React.ReactNode }) {
         {children}
       </div>
     </div>
+  );
+}
+
+function SaveLayout({ pathname }: { pathname: string }) {
+  const canvasId = canvasIdFromPath(pathname);
+  const { state, send } = useWorkspace();
+  const { t } = useI18n();
+  const [saving, setSaving] = useState(false);
+  const canvas = canvasId ? state?.canvases.find((item) => item.id === canvasId) : undefined;
+  if (!canvasId || !canvas || !state) return null;
+  const choice = layoutSaveChoice(state.memories, canvas.id);
+
+  async function save() {
+    setSaving(true);
+    try {
+      await send(`/api/canvases/${canvasId}/remember`, {
+        method: "POST",
+        body: JSON.stringify(choice.note ? { note: choice.note } : {}),
+      });
+      toast.success(t(choice.toastKey));
+    } catch {
+      // The workspace already surfaces the request error.
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <button
+      type="button"
+      className="pc-save-layout"
+      data-save-layout={choice.mode}
+      title={t(choice.hintKey)}
+      disabled={saving}
+      onClick={() => void save()}
+    >
+      {t(choice.labelKey)}
+    </button>
   );
 }
 

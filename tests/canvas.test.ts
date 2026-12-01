@@ -10,6 +10,7 @@ import { parseIcs } from "../src/server/ics";
 import { csvTable } from "../src/server/csv";
 import { interpret, planCanvas } from "../src/server/planner";
 import { proposalSurface } from "../src/server/a2ui";
+import { layoutSaveChoice } from "../src/lib/layout-save";
 import { createCanvas, readStore, rememberLayout, syncPrefs } from "../src/server/store";
 import { atShanghai, dayKey } from "../src/server/time";
 import { attachAssistant, decidePermission, detachAssistant, promptAssistant } from "../src/server/acp/manager";
@@ -108,6 +109,52 @@ test("memories can be edited and removed", () => {
   data.memories = data.memories.filter((item) => item.id !== role.id);
   syncPrefs(data);
   assert.equal(data.preferences.role, "");
+});
+
+test("saving a layout updates the existing memory and leaves the canvas where it is", () => {
+  const data = readStore();
+  const today = data.canvases[0];
+  const weekly = data.canvases[1];
+  assert.equal(layoutSaveChoice(data.memories, today.id).mode, "update");
+  assert.equal(layoutSaveChoice(data.memories, weekly.id).mode, "create");
+  assert.equal(layoutSaveChoice(data.memories, weekly.id).note, "从画布上记住的布局。");
+
+  const existing = data.memories.find(
+    (memory) => memory.kind === "canvas-layout" && memory.canvasId === today.id,
+  );
+  assert.ok(existing);
+  const originalId = existing.id;
+  const originalBody = existing.body;
+  const widgetsBefore = structuredClone(today.widgets);
+  today.layout = today.layout.map((box) => ({ ...box, y: box.y + 3 }));
+  const moved = structuredClone(today.layout);
+  const updated = rememberLayout(data, today);
+  assert.equal(updated.id, originalId);
+  assert.equal(updated.body, originalBody);
+  assert.equal(updated.title, `布局 · ${today.name}`);
+  assert.equal(JSON.stringify(today.layout), JSON.stringify(moved));
+  assert.equal(JSON.stringify(updated.payload.layout), JSON.stringify(moved));
+  assert.equal(JSON.stringify(today.widgets), JSON.stringify(widgetsBefore));
+  assert.equal(
+    data.memories.filter((memory) => memory.kind === "canvas-layout" && memory.canvasId === today.id).length,
+    1,
+  );
+
+  const created = rememberLayout(data, weekly, "从画布上记住的布局。");
+  const again = rememberLayout(data, weekly);
+  assert.equal(created.id, again.id);
+  assert.equal(again.body, "从画布上记住的布局。");
+  assert.equal(layoutSaveChoice(data.memories, weekly.id).mode, "update");
+  assert.equal(layoutSaveChoice(data.memories, weekly.id).note, undefined);
+  assert.equal(
+    data.memories.filter((memory) => memory.kind === "canvas-layout" && memory.canvasId === weekly.id).length,
+    1,
+  );
+  assert.equal(
+    data.memories.filter((memory) => memory.kind === "canvas-layout" && memory.canvasId === today.id).length,
+    1,
+  );
+  assert.equal(JSON.stringify(weekly.layout), JSON.stringify(again.payload.layout));
 });
 
 test("coding assistant shows a diff and waits before writing", async () => {
