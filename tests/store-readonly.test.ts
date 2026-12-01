@@ -7,11 +7,19 @@ import { disconnectGoogle, readSecrets } from "../src/server/google";
 import { mutate, readStore } from "../src/server/store";
 
 const originalMkdir = fs.mkdirSync;
+const originalWrite = fs.writeFileSync;
 const originalDataDir = process.env.DATA_DIR;
+
+function fsError(code: string, message: string) {
+  const error = new Error(message) as NodeJS.ErrnoException;
+  error.code = code;
+  return error;
+}
 
 describe("unwritable data directory", { concurrency: false }, () => {
   afterEach(() => {
     fs.mkdirSync = originalMkdir;
+    fs.writeFileSync = originalWrite;
     if (originalDataDir === undefined) delete process.env.DATA_DIR;
     else process.env.DATA_DIR = originalDataDir;
   });
@@ -48,20 +56,64 @@ describe("unwritable data directory", { concurrency: false }, () => {
     assert.equal(readStore().canvases[0]?.name, "只活在这次进程里");
   });
 
-  test("a read-only parent directory still seeds demo canvases", () => {
-    const parent = fs.mkdtempSync(path.join(os.tmpdir(), "canvas-ro-"));
-    fs.chmodSync(parent, 0o555);
-    const dir = path.join(parent, "data");
+  test("mkdir EACCES serves seeded demo canvases", () => {
+    const dir = path.join(os.tmpdir(), `canvas-eacces-${process.pid}-${Date.now()}`);
     process.env.DATA_DIR = dir;
-    try {
-      const data = readStore();
-      assert.equal(data.canvases[0]?.name, "今天");
-      assert.ok(data.canvases.some((canvas) => canvas.name === "周报草稿"));
-      assert.equal(fs.existsSync(dir), false);
-    } finally {
-      fs.chmodSync(parent, 0o755);
-      fs.rmSync(parent, { recursive: true, force: true });
-    }
+    fs.mkdirSync = ((target: fs.PathLike, options?: fs.MakeDirectoryOptions) => {
+      if (path.resolve(String(target)) === path.resolve(dir)) {
+        throw fsError("EACCES", `EACCES: permission denied, mkdir '${dir}'`);
+      }
+      return originalMkdir(target, options);
+    }) as typeof fs.mkdirSync;
+
+    const data = readStore();
+    assert.equal(data.canvases[0]?.name, "今天");
+    assert.ok(data.canvases.some((canvas) => canvas.name === "周报草稿"));
+    assert.equal(fs.existsSync(dir), false);
+  });
+
+  test("a secrets write failure leaves the saved board on disk", () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "canvas-secrets-only-"));
+    process.env.DATA_DIR = dir;
+    const saved = readStore();
+    saved.canvases[0].name = "磁盘上的今天";
+    fs.writeFileSync(path.join(dir, "store.json"), JSON.stringify(saved));
+    fs.writeFileSync = ((file: fs.PathLike, data: string, options?: fs.WriteFileOptions) => {
+      if (String(file).endsWith(`${path.sep}secrets.json`)) {
+        throw fsError("EACCES", "EACCES: permission denied, open 'secrets.json'");
+      }
+      return originalWrite(file, data, options);
+    }) as typeof fs.writeFileSync;
+
+    disconnectGoogle("calendar");
+    assert.equal(readStore().canvases[0]?.name, "磁盘上的今天");
+    assert.equal(fs.existsSync(path.join(dir, "secrets.json")), false);
+    assert.deepEqual(readSecrets(), {});
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  test("a board write failure leaves saved tokens on disk", async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "canvas-store-only-"));
+    process.env.DATA_DIR = dir;
+    fs.writeFileSync(
+      path.join(dir, "secrets.json"),
+      JSON.stringify({ google: { calendar: { access_token: "tok", expiry: 1, scope: "s" } } }),
+    );
+    fs.writeFileSync = ((file: fs.PathLike, data: string, options?: fs.WriteFileOptions) => {
+      if (String(file).endsWith(`${path.sep}store.json`)) {
+        throw fsError("EROFS", "EROFS: read-only file system, open 'store.json'");
+      }
+      return originalWrite(file, data, options);
+    }) as typeof fs.writeFileSync;
+
+    assert.equal(readStore().canvases[0]?.name, "今天");
+    assert.equal(readSecrets().google?.calendar?.access_token, "tok");
+    await mutate((store) => {
+      store.canvases[0].name = "只在内存";
+    });
+    assert.equal(readStore().canvases[0]?.name, "只在内存");
+    assert.equal(readSecrets().google?.calendar?.access_token, "tok");
+    fs.rmSync(dir, { recursive: true, force: true });
   });
 
   test("a writable data directory still stores the board and tokens on disk", () => {

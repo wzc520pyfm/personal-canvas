@@ -31,7 +31,7 @@ export function googleConfigured() {
 
 export function readSecrets(): Secrets {
   const dir = dataDir();
-  if (usingMemoryData(dir)) return structuredClone(memorySecrets.get(dir) ?? {});
+  if (usingMemoryData("secrets.json", dir)) return structuredClone(memorySecrets.get(dir) ?? {});
   const file = secretsPath();
   if (!fs.existsSync(file)) return {};
   try {

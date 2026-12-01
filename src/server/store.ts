@@ -19,9 +19,11 @@ export function dataDir() {
 
 // Vercel serverless cwd is the read-only /var/task. mkdir of data/ there throws
 // ENOENT, not EROFS. When the directory cannot be created, keep the demo board
-// in memory for this process so opening the site does not crash.
+// in memory for this process so opening the site does not crash. A later write
+// failure for one file stays on that file, so the other file can still be read.
 const UNWRITABLE_FS = new Set(["ENOENT", "EACCES", "EPERM", "EROFS", "ENOTDIR"]);
-const writableDecision = new Map<string, boolean>();
+const unwritableDirs = new Set<string>();
+const memoryFiles = new Set<string>();
 const memoryBoards = new Map<string, StoreData>();
 
 function isUnwritableFs(error: unknown) {
@@ -29,8 +31,12 @@ function isUnwritableFs(error: unknown) {
   return UNWRITABLE_FS.has(String((error as { code?: unknown }).code));
 }
 
-export function usingMemoryData(dir = dataDir()) {
-  return writableDecision.get(dir) === false;
+function fileKey(dir: string, filename: string) {
+  return `${dir}\0${filename}`;
+}
+
+export function usingMemoryData(filename: string, dir = dataDir()) {
+  return unwritableDirs.has(dir) || memoryFiles.has(fileKey(dir, filename));
 }
 
 function memoryBoard(dir: string) {
@@ -44,15 +50,21 @@ function memoryBoard(dir: string) {
 
 export function writeDataFile(filename: string, contents: string) {
   const dir = dataDir();
-  if (writableDecision.get(dir) === false) return false;
+  if (unwritableDirs.has(dir)) return false;
   try {
     fs.mkdirSync(dir, { recursive: true });
+  } catch (error) {
+    if (!isUnwritableFs(error)) throw error;
+    unwritableDirs.add(dir);
+    return false;
+  }
+  try {
     fs.writeFileSync(path.join(dir, filename), contents);
-    writableDecision.set(dir, true);
+    memoryFiles.delete(fileKey(dir, filename));
     return true;
   } catch (error) {
     if (!isUnwritableFs(error)) throw error;
-    writableDecision.set(dir, false);
+    memoryFiles.add(fileKey(dir, filename));
     return false;
   }
 }
@@ -204,7 +216,7 @@ function seed(now = new Date()): StoreData {
 
 export function readStore(): StoreData {
   const dir = dataDir();
-  if (usingMemoryData(dir)) return structuredClone(memoryBoard(dir));
+  if (usingMemoryData("store.json", dir)) return structuredClone(memoryBoard(dir));
   const file = storePath();
   if (!fs.existsSync(file)) {
     const initial = seed();
