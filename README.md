@@ -25,6 +25,10 @@ npm run dev
 
 数据写在本机 `data/store.json`（已忽略，不进 git）。删掉这个文件会在下次启动时重新放上示例画布。
 
+部署到 Vercel 时不是这样。Serverless 函数的当前目录是只读的 `/var/task`，在那里创建 `data/` 会得到 `ENOENT`，站点原先因此打不开。这种环境下不再写磁盘，而是在当前函数进程的内存里放同一套示例画布（「今天」和「周报草稿」），页面可以打开。这块内存只跟着这一次函数实例：冷启动、实例回收，或请求落到另一台实例上，画布会回到刚种下的示例。拖动、确认排布、记忆、上传和 Google 令牌都不会留下来，令牌也不会写到部署机器的磁盘上。本机 `npm install && npm run dev` 仍把数据写到仓库里的 `data/`（含 `data/secrets.json`）。`DATA_DIR` 指向一个真正可写的目录时，同样继续写文件。
+
+On Vercel the serverless filesystem cannot create `data/`, so the deployment keeps that demo board in memory for the current function instance only. Self-hosting still writes `data/store.json` and `data/secrets.json` on disk.
+
 ## 本地运行
 
 需要 Node.js 22 或更新版本。

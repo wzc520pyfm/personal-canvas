@@ -17,6 +17,58 @@ export function dataDir() {
   return process.env.DATA_DIR || path.join(process.cwd(), "data");
 }
 
+// Vercel serverless cwd is the read-only /var/task. mkdir of data/ there throws
+// ENOENT, not EROFS. When the directory cannot be created, keep the demo board
+// in memory for this process so opening the site does not crash. A later write
+// failure for one file stays on that file, so the other file can still be read.
+const UNWRITABLE_FS = new Set(["ENOENT", "EACCES", "EPERM", "EROFS", "ENOTDIR"]);
+const unwritableDirs = new Set<string>();
+const memoryFiles = new Set<string>();
+const memoryBoards = new Map<string, StoreData>();
+
+function isUnwritableFs(error: unknown) {
+  if (!error || typeof error !== "object" || !("code" in error)) return false;
+  return UNWRITABLE_FS.has(String((error as { code?: unknown }).code));
+}
+
+function fileKey(dir: string, filename: string) {
+  return `${dir}\0${filename}`;
+}
+
+export function usingMemoryData(filename: string, dir = dataDir()) {
+  return unwritableDirs.has(dir) || memoryFiles.has(fileKey(dir, filename));
+}
+
+function memoryBoard(dir: string) {
+  let board = memoryBoards.get(dir);
+  if (!board) {
+    board = seed();
+    memoryBoards.set(dir, board);
+  }
+  return board;
+}
+
+export function writeDataFile(filename: string, contents: string) {
+  const dir = dataDir();
+  if (unwritableDirs.has(dir)) return false;
+  try {
+    fs.mkdirSync(dir, { recursive: true });
+  } catch (error) {
+    if (!isUnwritableFs(error)) throw error;
+    unwritableDirs.add(dir);
+    return false;
+  }
+  try {
+    fs.writeFileSync(path.join(dir, filename), contents);
+    memoryFiles.delete(fileKey(dir, filename));
+    return true;
+  } catch (error) {
+    if (!isUnwritableFs(error)) throw error;
+    memoryFiles.add(fileKey(dir, filename));
+    return false;
+  }
+}
+
 function storePath() {
   return path.join(dataDir(), "store.json");
 }
@@ -163,11 +215,15 @@ function seed(now = new Date()): StoreData {
 }
 
 export function readStore(): StoreData {
+  const dir = dataDir();
+  if (usingMemoryData("store.json", dir)) return structuredClone(memoryBoard(dir));
   const file = storePath();
   if (!fs.existsSync(file)) {
     const initial = seed();
-    fs.mkdirSync(dataDir(), { recursive: true });
-    fs.writeFileSync(file, JSON.stringify(initial, null, 2));
+    if (!writeDataFile("store.json", JSON.stringify(initial, null, 2))) {
+      memoryBoards.set(dir, initial);
+      return structuredClone(initial);
+    }
     return initial;
   }
   const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as StoreData;
@@ -183,8 +239,9 @@ export function mutate<T>(fn: (data: StoreData) => T): Promise<T> {
   const job = queue.then(() => {
     const data = readStore();
     const result = fn(data);
-    fs.mkdirSync(dataDir(), { recursive: true });
-    fs.writeFileSync(storePath(), JSON.stringify(data, null, 2));
+    if (!writeDataFile("store.json", JSON.stringify(data, null, 2))) {
+      memoryBoards.set(dataDir(), data);
+    }
     return result;
   });
   queue = job.then(

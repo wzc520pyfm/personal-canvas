@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import type { CalendarEvent, MailItem } from "@/lib/types";
-import { dataDir } from "./store";
+import { dataDir, usingMemoryData, writeDataFile } from "./store";
 
 type Token = {
   access_token: string;
@@ -23,11 +23,15 @@ function secretsPath() {
   return path.join(dataDir(), "secrets.json");
 }
 
+const memorySecrets = new Map<string, Secrets>();
+
 export function googleConfigured() {
   return Boolean(process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLIENT_SECRET);
 }
 
 export function readSecrets(): Secrets {
+  const dir = dataDir();
+  if (usingMemoryData("secrets.json", dir)) return structuredClone(memorySecrets.get(dir) ?? {});
   const file = secretsPath();
   if (!fs.existsSync(file)) return {};
   try {
@@ -38,8 +42,12 @@ export function readSecrets(): Secrets {
 }
 
 function writeSecrets(secrets: Secrets) {
-  fs.mkdirSync(dataDir(), { recursive: true });
-  fs.writeFileSync(secretsPath(), JSON.stringify(secrets, null, 2));
+  const dir = dataDir();
+  if (writeDataFile("secrets.json", JSON.stringify(secrets, null, 2))) {
+    memorySecrets.delete(dir);
+    return;
+  }
+  memorySecrets.set(dir, secrets);
 }
 
 export function authUrl(origin: string, product: "calendar" | "mail", state: string) {
