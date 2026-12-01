@@ -6,11 +6,11 @@ import {
   armTool,
   canvasCompactor,
   cellFromPointer,
-  clearPins,
-  pinPlacement,
+  narrowLayout,
   placeWithoutOverlap,
   pointerGesture,
   resolvePlacement,
+  setLayoutPacking,
   spanForGrid,
 } from "../src/lib/placement";
 
@@ -94,22 +94,34 @@ describe("widget placement", () => {
     assert.equal(placed.y, 5);
   });
 
-  test("a pinned block stays where it was dropped and an unpinned gap still closes", () => {
-    clearPins();
+  test("a saved gap stays put until the user is dragging a block", () => {
     const layout = [
       { i: "a", x: 0, y: 0, w: 6, h: 4 },
       { i: "b", x: 6, y: 8, w: 4, h: 4 },
     ];
-    const packed = canvasCompactor.compact(layout, 12);
-    assert.equal(canvasCompactor.type, "vertical");
-    assert.equal(packed.find((item) => item.i === "b")?.y, 0);
-    pinPlacement("b", { x: 6, y: 8, w: 4, h: 4 });
+    setLayoutPacking(false);
     const kept = canvasCompactor.compact(layout, 12);
-    const pinned = kept.find((item) => item.i === "b");
-    assert.equal(pinned?.y, 8);
-    assert.equal(pinned?.static, false);
+    assert.equal(canvasCompactor.type, "vertical");
+    assert.equal(kept.find((item) => item.i === "b")?.y, 8);
     assert.equal(layout[1].y, 8);
-    clearPins();
+    setLayoutPacking(true);
+    const packed = canvasCompactor.compact(layout, 12);
+    assert.equal(packed.find((item) => item.i === "b")?.y, 0);
+    setLayoutPacking(false);
+  });
+
+  test("a narrow layout keeps the saved row", () => {
+    const narrow = narrowLayout([
+      { i: "low", x: 4, y: 12, w: 6, h: 9, minW: 3, minH: 4 },
+      { i: "high", x: 0, y: 2, w: 6, h: 8 },
+    ]);
+    assert.deepEqual(
+      narrow.map((item) => ({ i: item.i, x: item.x, y: item.y, w: item.w })),
+      [
+        { i: "low", x: 0, y: 12, w: 1 },
+        { i: "high", x: 0, y: 2, w: 1 },
+      ],
+    );
   });
 
   test("the layout prompt copy is unchanged", () => {

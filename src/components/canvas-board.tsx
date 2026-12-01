@@ -21,11 +21,13 @@ import {
   CANVAS_GRID,
   armTool,
   canvasCompactor,
+  narrowLayout,
   pointerGesture,
-  pinPlacement,
   placeWithoutOverlap,
   previewRect,
   resolvePlacement,
+  setLayoutPacking,
+  spanForGrid,
 } from "@/lib/placement";
 import type { PublicCanvas, WidgetKind, WidgetSpec, WidgetView } from "@/lib/types";
 
@@ -117,15 +119,20 @@ export function CanvasBoard({ canvas }: { canvas: PublicCanvas }) {
   }, [canvas.layout, canvas.widgets]);
   const layout = useMemo(() => {
     if (cols === 1) {
-      return widgets.map((widget, index) => ({
-        i: widget.id,
-        x: 0,
-        y: index * 8,
-        w: 1,
-        h: 8,
-        minW: 1,
-        minH: 4,
-      }));
+      return narrowLayout(
+        widgets.map((widget) => {
+          const box = canvas.layout.find((item) => item.i === widget.id);
+          return {
+            i: widget.id,
+            x: 0,
+            y: box?.y ?? 0,
+            w: 1,
+            h: box?.h ?? 8,
+            minW: 1,
+            minH: box?.minH ?? 4,
+          };
+        }),
+      );
     }
     return canvas.layout;
   }, [canvas.layout, cols, widgets]);
@@ -223,6 +230,7 @@ export function CanvasBoard({ canvas }: { canvas: PublicCanvas }) {
       zoom: measuredZoom > 0 ? measuredZoom : 1,
     };
     const placed = resolvePlacement(clientX, clientY, bounds, metrics, tool, canvasRef.current.layout);
+    lastCellRef.current = placed;
     setPreview(placed ? previewRect(metrics, placed) : null);
     return placed;
   }
@@ -230,6 +238,10 @@ export function CanvasBoard({ canvas }: { canvas: PublicCanvas }) {
   const showPreviewRef = useRef(showPreview);
   const clearPlacementRef = useRef(clearPlacement);
   const dragItemRef = useRef(dragItem);
+  const interactionEpoch = useRef(0);
+  const queuedPlace = useRef<{ tool: DockTool; at: { x: number; y: number; w: number; h: number } } | null>(null);
+  const lastCellRef = useRef<{ x: number; y: number; w: number; h: number } | null>(null);
+  const confirmArmedRef = useRef<() => void>(() => undefined);
   showPreviewRef.current = showPreview;
   clearPlacementRef.current = clearPlacement;
   dragItemRef.current = dragItem;
@@ -239,6 +251,7 @@ export function CanvasBoard({ canvas }: { canvas: PublicCanvas }) {
   }
 
   async function placeWidget(tool: DockTool, at: { x: number; y: number; w: number; h: number }) {
+    interactionEpoch.current += 1;
     if (codingTaken(tool)) {
       toast.message(t("codingExists"));
       setArmed(null);
@@ -246,8 +259,12 @@ export function CanvasBoard({ canvas }: { canvas: PublicCanvas }) {
       setPointer(null);
       return;
     }
-    if (placing.current) return;
+    if (placing.current) {
+      queuedPlace.current = { tool, at };
+      return;
+    }
     placing.current = true;
+    const epoch = interactionEpoch.current;
     const current = canvasRef.current;
     const id = `w_${tool.kind}_${Math.random().toString(36).slice(2, 8)}`;
     const box = placeWithoutOverlap(current.layout, {
@@ -259,7 +276,6 @@ export function CanvasBoard({ canvas }: { canvas: PublicCanvas }) {
       minW: colsRef.current <= 1 ? 1 : 3,
       minH: 4,
     });
-    pinPlacement(id, box);
     const spec: WidgetSpec = {
       id,
       kind: tool.kind,
@@ -279,12 +295,36 @@ export function CanvasBoard({ canvas }: { canvas: PublicCanvas }) {
       });
     } finally {
       placing.current = false;
-      setArmed(null);
-      setDragItem(null);
-      setPreview(null);
-      setPointer(null);
+      const next = queuedPlace.current;
+      queuedPlace.current = null;
+      if (next) {
+        void placeWidget(next.tool, next.at);
+        return;
+      }
+      if (interactionEpoch.current === epoch) {
+        setArmed(null);
+        setDragItem(null);
+        setPreview(null);
+        setPointer(null);
+        lastCellRef.current = null;
+      }
     }
   }
+
+  function placeAtEnd(tool: DockTool) {
+    const y = canvasRef.current.layout.reduce((max, item) => Math.max(max, item.y + item.h), 0);
+    const span = spanForGrid(tool, colsRef.current);
+    void placeWidget(tool, { x: 0, y, w: span.w, h: span.h });
+  }
+
+  function confirmArmed() {
+    const tool = armedRef.current;
+    if (!tool) return;
+    const cell = lastCellRef.current;
+    if (cell) void placeWidget(tool, cell);
+    else placeAtEnd(tool);
+  }
+  confirmArmedRef.current = confirmArmed;
 
   useEffect(() => {
     setOffer(null);
@@ -310,6 +350,13 @@ export function CanvasBoard({ canvas }: { canvas: PublicCanvas }) {
       }
     };
     const onKey = (event: KeyboardEvent) => {
+      const target = event.target;
+      const typing = target instanceof HTMLElement && Boolean(target.closest("input, textarea, select"));
+      if (event.key === "Enter" && armedRef.current && !typing) {
+        event.preventDefault();
+        confirmArmedRef.current();
+        return;
+      }
       if (event.key !== "Escape") return;
       if (!armedRef.current && !dragItemRef.current && !railGesture.current) return;
       if (railGesture.current) ignorePointerUp.current = true;
@@ -336,6 +383,8 @@ export function CanvasBoard({ canvas }: { canvas: PublicCanvas }) {
   function onToolPointerDown(tool: DockTool, event: React.PointerEvent<HTMLButtonElement>) {
     if (event.button !== 0) return;
     event.preventDefault();
+    ignorePointerUp.current = false;
+    interactionEpoch.current += 1;
     fromPointer.current = true;
     railGesture.current = {
       tool,
@@ -385,6 +434,7 @@ export function CanvasBoard({ canvas }: { canvas: PublicCanvas }) {
       toast.message(t("codingExists"));
       return;
     }
+    interactionEpoch.current += 1;
     const next = armTool(armedRef.current, gesture.tool);
     setArmed(next);
     setPointer(next ? { clientX: event.clientX, clientY: event.clientY } : null);
@@ -401,7 +451,7 @@ export function CanvasBoard({ canvas }: { canvas: PublicCanvas }) {
       toast.message(t("codingExists"));
       return;
     }
-    setArmed((current) => armTool(current, tool));
+    placeAtEnd(tool);
   }
 
   function onCanvasClick(event: React.MouseEvent<HTMLDivElement>) {
@@ -475,7 +525,7 @@ export function CanvasBoard({ canvas }: { canvas: PublicCanvas }) {
               onPointerMove={onToolPointerMove}
               onPointerUp={onToolPointerUp}
               onPointerCancel={() => {
-                ignorePointerUp.current = true;
+                ignorePointerUp.current = false;
                 clearPlacement();
               }}
               onClick={() => onToolClick(item)}
@@ -543,8 +593,16 @@ export function CanvasBoard({ canvas }: { canvas: PublicCanvas }) {
               threshold: 4,
             }}
             resizeConfig={{ enabled: cols > 1, handles: ["se"] }}
-            onDragStop={(next) => void persistLayout(next)}
-            onResizeStop={(next) => void persistLayout(next)}
+            onDragStart={() => setLayoutPacking(true)}
+            onDragStop={(next) => {
+              setLayoutPacking(false);
+              void persistLayout(next);
+            }}
+            onResizeStart={() => setLayoutPacking(true)}
+            onResizeStop={(next) => {
+              setLayoutPacking(false);
+              void persistLayout(next);
+            }}
           >
             {widgets.map((widget) => (
               <div key={widget.id}>
@@ -593,7 +651,20 @@ export function CanvasBoard({ canvas }: { canvas: PublicCanvas }) {
               style={{ left: preview.left, top: preview.top, width: preview.width, height: preview.height }}
             />
           ) : null}
-          {armed ? <div className="pc-place-layer" onClick={onCanvasClick} /> : null}
+          {armed ? (
+            <div
+              className="pc-place-layer"
+              tabIndex={0}
+              role="button"
+              aria-label={t("placeHint")}
+              onClick={onCanvasClick}
+              onKeyDown={(event) => {
+                if (event.key !== "Enter" && event.key !== " ") return;
+                event.preventDefault();
+                confirmArmed();
+              }}
+            />
+          ) : null}
           </div>
         ) : (
           <div className="h-40" />

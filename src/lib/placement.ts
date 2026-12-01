@@ -1,5 +1,5 @@
 import { calcGridItemPosition, calcXY, verticalCompactor } from "react-grid-layout/core";
-import type { Compactor, Layout, LayoutItem } from "react-grid-layout";
+import type { Compactor, Layout } from "react-grid-layout";
 import type { LayoutBox } from "@/lib/types";
 
 export const DRAG_THRESHOLD_PX = 6;
@@ -27,43 +27,29 @@ type Rect = { left: number; top: number; right: number; bottom: number };
 
 const MAX_ROWS = 10_000;
 
-const pinned = new Map<string, { x: number; y: number; w: number; h: number }>();
-
-/** Keep a just-placed block on its cell while other blocks still pack normally. */
-export function pinPlacement(id: string, box: { x: number; y: number; w: number; h: number }) {
-  pinned.set(id, box);
-}
-
-export function clearPins() {
-  pinned.clear();
-}
+let packing = false;
 
 /**
- * Existing drags use vertical packing. A block passed to pinPlacement stays
- * on the cell under the pointer instead of being pushed below whatever it overlaps.
+ * Vertical packing runs only while the user is dragging or resizing a block
+ * that is already on the canvas. Opening a saved layout leaves each block on
+ * the cell that was stored, including one just dropped into a gap.
  */
+export function setLayoutPacking(active: boolean) {
+  packing = active;
+}
+
 export const canvasCompactor: Compactor = {
   type: "vertical",
   allowOverlap: false,
   compact(layout: Layout, cols: number) {
-    for (const item of layout) {
-      const pin = pinned.get(item.i);
-      if (pin && (item.x !== pin.x || item.y !== pin.y || item.w !== pin.w || item.h !== pin.h)) {
-        pinned.delete(item.i);
-      }
-    }
-    const prepared: Layout = layout.map((item) =>
-      pinned.has(item.i) ? { ...item, static: true } : item,
-    );
-    const compacted = verticalCompactor.compact(prepared, cols);
-    return compacted.map((item) => restorePin(item));
+    if (!packing) return layout.map((item) => ({ ...item }));
+    return verticalCompactor.compact(layout, cols);
   },
 };
 
-function restorePin(item: LayoutItem): LayoutItem {
-  const pin = pinned.get(item.i);
-  if (!pin) return item;
-  return { ...item, x: pin.x, y: pin.y, w: pin.w, h: pin.h, static: false };
+/** One-column display keeps the saved row instead of restacking from zero. */
+export function narrowLayout<T extends LayoutBox>(items: readonly T[]): T[] {
+  return items.map((item) => ({ ...item, x: 0, w: 1, minW: 1 }));
 }
 
 export function pointerGesture(distancePx: number, threshold = DRAG_THRESHOLD_PX): "click" | "drag" {
